@@ -4,7 +4,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
-      xcode: latest
+      xcode: 16.4   # pinned: Xcode 26 'latest' ships without iOS platform -> MoltenVK fetchDependencies fails
       vars:
         MOLTENVK_TAG: v1.4.1   # MobileGL's Vulkan backend (Magma) runs on top of MoltenVK
         IOS_MIN: "14.0"
@@ -29,7 +29,7 @@ workflows:
           xcodebuild -showsdks | grep -i "ios" || true
           # The iOS platform must be registered with this Xcode, otherwise xcodebuild fails
           # instantly with "Any iOS Device ... is missing operatingSystemVersion".
-          xcodebuild -downloadPlatform iOS || true
+          xcodebuild -downloadPlatform iOS 2>&1 | tail -5 || true
           xcodebuild -runFirstLaunch || true
           xcodebuild -showdestinations -scheme "MoltenVK Package (iOS only)" \
             -project MoltenVKPackaging.xcodeproj 2>&1 | head -20 || true
