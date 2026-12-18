@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include "EGLImpl.h"
+#include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #if defined(__APPLE__) && defined(MOBILEGL_IOS)
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -39,7 +40,6 @@
 #include <MG_Remote/Client/BackendObject_Remote.h>
 #include <MG_Remote/Client/ClientSession.h>
 #include <MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.h>
-#include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #include <MG_State/GLState/Core.h>
 #include <optional>
 #endif
