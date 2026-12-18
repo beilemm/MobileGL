@@ -63,7 +63,7 @@ jobs:
           cp "$DYLIB" artifacts/libMobileGL.dylib
           codesign -f -s - artifacts/libMobileGL.dylib
           file artifacts/libMobileGL.dylib
-          lipo -verify_arch arm64 artifacts/libMobileGL.dylib
+          lipo artifacts/libMobileGL.dylib -verify_arch arm64
           otool -L artifacts/libMobileGL.dylib
           codesign --verify --strict --verbose=2 artifacts/libMobileGL.dylib
 
