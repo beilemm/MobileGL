@@ -7,6 +7,14 @@
 // End of Source File Header
 
 #include "EGLImpl.h"
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <dlfcn.h>
+#include <mutex>
+#endif
 #include "EGLPlatformExtensions.h"
 #include "SharedImageFlushPolicy.h"
 #include "WaylandWindow.h"
@@ -30,6 +38,7 @@
 #include <MG_Remote/Client/BackendObject_Remote.h>
 #include <MG_Remote/Client/ClientSession.h>
 #include <MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.h>
+#include <MG_Impl/GLImpl/Getter/GL_Getter.h>
 #include <MG_State/GLState/Core.h>
 #include <optional>
 #endif
@@ -230,7 +239,182 @@ namespace MobileGL::MG_Impl::EGLImpl {
         }
     } // namespace
 
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+    // iOS auto-context: a launcher that only hands the app a bare CAMetalLayer (no EGL calls reach
+    // this library) leaves the first GL call with no context and no renderer. On the first GL call
+    // of a process that has never seen an eglMakeCurrent, build display + context + window surface
+    // on the app's CAMetalLayer and make it current on the calling thread. Disable with
+    // MOBILEGL_AUTO_CONTEXT=0.
+    namespace {
+        std::atomic<bool> g_appMadeContextCurrent{false};
+        std::atomic<bool> g_autoContextDone{false};
+
+        template <typename Fn>
+        Fn ObjcFn() {
+            return reinterpret_cast<Fn>(objc_msgSend);
+        }
+        id ObjcId(id obj, const char* sel) {
+            return obj ? ObjcFn<id (*)(id, SEL)>()(obj, sel_registerName(sel)) : nullptr;
+        }
+        id ObjcIdAt(id obj, const char* sel, unsigned long i) {
+            return obj ? ObjcFn<id (*)(id, SEL, unsigned long)>()(obj, sel_registerName(sel), i) : nullptr;
+        }
+        unsigned long ObjcCount(id obj) {
+            return obj ? ObjcFn<unsigned long (*)(id, SEL)>()(obj, sel_registerName("count")) : 0;
+        }
+        bool ObjcIsKind(id obj, Class cls) {
+            return obj && cls && ObjcFn<bool (*)(id, SEL, Class)>()(obj, sel_registerName("isKindOfClass:"), cls);
+        }
+
+        id FindMetalLayer(id layer, Class metalClass, int depth) {
+            if (!layer || depth > 16) return nullptr;
+            if (ObjcIsKind(layer, metalClass)) return layer;
+            id subs = ObjcId(layer, "sublayers");
+            const unsigned long n = ObjcCount(subs);
+            for (unsigned long i = 0; i < n; ++i) {
+                if (id found = FindMetalLayer(ObjcIdAt(subs, "objectAtIndex:", i), metalClass, depth + 1)) return found;
+            }
+            return nullptr;
+        }
+
+        // Preferred source: the launcher hands the layer over (env MOBILEGL_METAL_LAYER = hex
+        // pointer, or an exported symbol `MobileGLMetalLayer` holding the pointer). The UIKit
+        // walk is the fallback and runs on the main thread only.
+        void* LayerFromLauncher() {
+            if (const char* env = std::getenv("MOBILEGL_METAL_LAYER")) {
+                void* p = reinterpret_cast<void*>(std::strtoull(env, nullptr, 0));
+                if (p && ObjcIsKind(reinterpret_cast<id>(p), objc_getClass("CAMetalLayer"))) return p;
+            }
+            if (void* sym = dlsym(RTLD_DEFAULT, "MobileGLMetalLayer")) {
+                void* p = *reinterpret_cast<void**>(sym);
+                if (p && ObjcIsKind(reinterpret_cast<id>(p), objc_getClass("CAMetalLayer"))) return p;
+            }
+            return nullptr;
+        }
+
+        void* WalkUIKitForLayer() {
+            Class app = objc_getClass("UIApplication");
+            Class metalClass = objc_getClass("CAMetalLayer");
+            if (!app || !metalClass) return nullptr;
+            id shared = ObjcId(reinterpret_cast<id>(app), "sharedApplication");
+            id windows = ObjcId(shared, "windows");
+            const unsigned long n = ObjcCount(windows);
+            for (unsigned long k = n; k > 0; --k) {
+                id window = ObjcIdAt(windows, "objectAtIndex:", k - 1);
+                if (id found = FindMetalLayer(ObjcId(window, "layer"), metalClass, 0)) return found;
+            }
+            return nullptr;
+        }
+
+        void* FindAppMetalLayer() {
+            if (void* p = LayerFromLauncher()) return p;
+            if (pthread_main_np()) return WalkUIKitForLayer();
+            // Render thread: ask the main thread, but never wait for it forever (it may itself be
+            // waiting on us).
+            static void* result = nullptr;
+            result = nullptr;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                result = WalkUIKitForLayer();
+                dispatch_semaphore_signal(sem);
+            });
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+                MGLOG_E("AutoContext: main thread did not answer within 3s");
+                return nullptr;
+            }
+            return result;
+        }
+
+        std::mutex g_autoContextMutex;
+
+        void AutoCreateContextIfNeeded() {
+            // Fast paths, no lock: the app drives EGL itself, or the auto-context is already done.
+            if (g_appMadeContextCurrent.load(std::memory_order_acquire)) return;
+            if (g_autoContextDone.load(std::memory_order_acquire)) return;
+            if (const char* off = std::getenv("MOBILEGL_AUTO_CONTEXT")) {
+                if (off[0] == '0') return;
+            }
+            thread_local bool inside = false;
+            if (inside) return;
+            inside = true;
+            struct Reset { ~Reset() { inside = false; } } reset;
+
+            // One creator at a time: a second thread's first GL call waits here, then sees "done".
+            std::lock_guard<std::mutex> once(g_autoContextMutex);
+            if (g_appMadeContextCurrent.load(std::memory_order_acquire)) return;
+            if (g_autoContextDone.load(std::memory_order_acquire)) return;
+
+            auto* state = GetStateEnsureInitialized();
+            if (!state || state->GetCurrentContext() != EGL_NO_CONTEXT) return;
+
+            void* layer = FindAppMetalLayer();
+            if (!layer) {
+                MGLOG_E("AutoContext: no CAMetalLayer found (will retry on the next GL call)");
+                return;
+            }
+            // From here the attempt is final: never create a second context.
+            g_autoContextDone.store(true, std::memory_order_release);
+            MGLOG_I("AutoContext: binding CAMetalLayer %p", layer);
+
+            EGLDisplay dpy = GetDisplay(EGL_DEFAULT_DISPLAY);
+            EGLint major = 0, minor = 0;
+            if (dpy == EGL_NO_DISPLAY || !Initialize(dpy, &major, &minor)) {
+                MGLOG_E("AutoContext: eglGetDisplay/eglInitialize failed, egl error 0x%x", (unsigned)GetError());
+                return;
+            }
+            (void)BindAPI(EGL_OPENGL_API);
+            const EGLint cfgAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+                                         EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                                         EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8, EGL_NONE};
+            EGLConfig config = nullptr;
+            EGLint numConfig = 0;
+            if (!ChooseConfig(dpy, cfgAttribs, &config, 1, &numConfig) || numConfig < 1) {
+                const EGLint relaxed[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE};
+                if (!ChooseConfig(dpy, relaxed, &config, 1, &numConfig) || numConfig < 1) {
+                    MGLOG_E("AutoContext: eglChooseConfig failed, egl error 0x%x", (unsigned)GetError());
+                    return;
+                }
+            }
+            const EGLint ctxAttribs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 6,
+                                         EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+                                         EGL_NONE};
+            EGLContext ctx = CreateContext(dpy, config, EGL_NO_CONTEXT, ctxAttribs);
+            if (ctx == EGL_NO_CONTEXT) {
+                const EGLint plain[] = {EGL_NONE};
+                ctx = CreateContext(dpy, config, EGL_NO_CONTEXT, plain);
+            }
+            if (ctx == EGL_NO_CONTEXT) {
+                MGLOG_E("AutoContext: eglCreateContext failed, egl error 0x%x", (unsigned)GetError());
+                return;
+            }
+            EGLSurface surf = CreateWindowSurface(dpy, config, reinterpret_cast<NativeWindowType>(layer), nullptr);
+            if (surf == EGL_NO_SURFACE) {
+                MGLOG_E("AutoContext: eglCreateWindowSurface failed, egl error 0x%x", (unsigned)GetError());
+                return;
+            }
+            (void)GetError(); // clear stale errors so the check below is about MakeCurrent only
+            if (!MakeCurrent(dpy, surf, surf, ctx)) {
+                MGLOG_E("AutoContext: eglMakeCurrent failed, egl error 0x%x", (unsigned)GetError());
+                return;
+            }
+            // Post-check before the game goes on.
+            const EGLint err = GetError();
+            const GLubyte* renderer = MobileGL::MG_Impl::GLImpl::GetString(GL_RENDERER);
+            if (err != EGL_SUCCESS || !renderer || !renderer[0]) {
+                MGLOG_E("AutoContext: post-check failed (egl error 0x%x, GL_RENDERER=%s)", (unsigned)err,
+                        renderer ? reinterpret_cast<const char*>(renderer) : "(null)");
+                return;
+            }
+            MGLOG_I("AutoContext: OK layer=%p ctx=%p surface=%p GL_RENDERER=%s", layer, ctx, surf,
+                    reinterpret_cast<const char*>(renderer));
+        }
+    } // namespace
+#else
+    namespace { inline void AutoCreateContextIfNeeded() {} }
+#endif
+
     std::recursive_mutex* LockGLCommands(Bool bindStream) {
+        AutoCreateContextIfNeeded();
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (MG_Remote::Client::RunsAsTheServerRole()) return nullptr;
 #endif
@@ -1100,6 +1284,9 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return EGL_FALSE;
         }
 
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+        if (ctx != EGL_NO_CONTEXT) g_appMadeContextCurrent.store(true, std::memory_order_release);
+#endif
         const auto oldDisplay = state->GetCurrentDisplay();
         const auto oldDraw = state->GetCurrentSurface(EGL_DRAW);
         const auto oldRead = state->GetCurrentSurface(EGL_READ);
