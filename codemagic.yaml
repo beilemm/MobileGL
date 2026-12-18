@@ -25,8 +25,30 @@ workflows:
           set -euo pipefail
           git clone --depth 1 --branch "$MOLTENVK_TAG" https://github.com/KhronosGroup/MoltenVK.git "$HOME/MoltenVK"
           cd "$HOME/MoltenVK"
-          ./fetchDependencies --ios
-          make ios
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i "ios" || true
+          # The iOS platform must be registered with this Xcode, otherwise xcodebuild fails
+          # instantly with "Any iOS Device ... is missing operatingSystemVersion".
+          xcodebuild -downloadPlatform iOS || true
+          xcodebuild -runFirstLaunch || true
+          xcodebuild -showdestinations -scheme "MoltenVK Package (iOS only)" \
+            -project MoltenVKPackaging.xcodeproj 2>&1 | head -20 || true
+          set +e
+          ./fetchDependencies --ios 2>&1 | tee "$HOME/fetch.log"
+          FETCH_RC=${PIPESTATUS[0]}
+          if [ "$FETCH_RC" -ne 0 ]; then
+            echo "=============== fetchDependencies FAILED (rc=$FETCH_RC) ==============="
+            grep -n -i -E "error:|fatal|failed|not installed|unable|No such" "$HOME/fetch.log" | head -40
+            exit "$FETCH_RC"
+          fi
+          make ios 2>&1 | tee "$HOME/make.log"
+          MAKE_RC=${PIPESTATUS[0]}
+          if [ "$MAKE_RC" -ne 0 ]; then
+            echo "=============== make ios FAILED (rc=$MAKE_RC) ==============="
+            grep -n -i -E "error:|fatal|failed|not installed|unable|No such" "$HOME/make.log" | head -40
+            exit "$MAKE_RC"
+          fi
+          set -e
           MVK_LIB="$(find Package/Latest/MoltenVK/static/MoltenVK.xcframework -path '*ios-arm64/*' -name 'libMoltenVK.a' ! -path '*simulator*' | head -1)"
           test -f "$MVK_LIB"
           echo "MoltenVK static lib: $MVK_LIB"
