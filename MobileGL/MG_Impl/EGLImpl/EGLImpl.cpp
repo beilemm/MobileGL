@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <mutex>
+#include <memory>
 #endif
 #include "EGLPlatformExtensions.h"
 #include "SharedImageFlushPolicy.h"
@@ -263,7 +264,7 @@ namespace MobileGL::MG_Impl::EGLImpl {
             return obj ? ObjcFn<unsigned long (*)(id, SEL)>()(obj, sel_registerName("count")) : 0;
         }
         bool ObjcIsKind(id obj, Class cls) {
-            return obj && cls && ObjcFn<bool (*)(id, SEL, Class)>()(obj, sel_registerName("isKindOfClass:"), cls);
+            return obj && cls && (ObjcFn<BOOL (*)(id, SEL, Class)>()(obj, sel_registerName("isKindOfClass:"), cls) != NO);
         }
 
         id FindMetalLayer(id layer, Class metalClass, int depth) {
@@ -310,22 +311,26 @@ namespace MobileGL::MG_Impl::EGLImpl {
             if (void* p = LayerFromLauncher()) return p;
             if (pthread_main_np()) return WalkUIKitForLayer();
             // Render thread: ask the main thread, but never wait for it forever (it may itself be
-            // waiting on us).
-            static void* result = nullptr;
-            result = nullptr;
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            // waiting on us). The answer lives in heap state shared with the block, so a main thread
+            // that answers after our timeout writes into memory that is still alive and unused.
+            struct Shared {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                std::atomic<void*> layer{nullptr};
+            };
+            auto shared = std::make_shared<Shared>();
             dispatch_async(dispatch_get_main_queue(), ^{
-                result = WalkUIKitForLayer();
-                dispatch_semaphore_signal(sem);
+                shared->layer.store(WalkUIKitForLayer());
+                dispatch_semaphore_signal(shared->sem);
             });
-            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+            if (dispatch_semaphore_wait(shared->sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
                 MGLOG_E("AutoContext: main thread did not answer within 3s");
                 return nullptr;
             }
-            return result;
+            return shared->layer.load();
         }
 
         std::mutex g_autoContextMutex;
+        int g_autoContextAttempts = 0; // guarded by g_autoContextMutex
 
         void AutoCreateContextIfNeeded() {
             // Fast paths, no lock: the app drives EGL itself, or the auto-context is already done.
@@ -347,21 +352,36 @@ namespace MobileGL::MG_Impl::EGLImpl {
             auto* state = GetStateEnsureInitialized();
             if (!state || state->GetCurrentContext() != EGL_NO_CONTEXT) return;
 
+            if (state->GetCurrentSurface(EGL_DRAW) != EGL_NO_SURFACE) return;
+            if (g_autoContextAttempts >= 5) return;
+
             void* layer = FindAppMetalLayer();
             if (!layer) {
                 MGLOG_E("AutoContext: no CAMetalLayer found (will retry on the next GL call)");
                 return;
             }
-            // From here the attempt is final: never create a second context.
-            g_autoContextDone.store(true, std::memory_order_release);
-            MGLOG_I("AutoContext: binding CAMetalLayer %p", layer);
+            ++g_autoContextAttempts;
+            MGLOG_I("AutoContext: attempt %d, binding CAMetalLayer %p", g_autoContextAttempts, layer);
 
-            EGLDisplay dpy = GetDisplay(EGL_DEFAULT_DISPLAY);
+            EGLDisplay dpy = EGL_NO_DISPLAY;
+            EGLContext ctx = EGL_NO_CONTEXT;
+            EGLSurface surf = EGL_NO_SURFACE;
+            // Any failure tears down what this attempt built, so the next GL call starts clean.
+            auto fail = [&](const char* what) {
+                MGLOG_E("AutoContext: %s failed, egl error 0x%x", what, (unsigned)GetError());
+                if (dpy != EGL_NO_DISPLAY) {
+                    (void)MakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                    if (surf != EGL_NO_SURFACE) (void)DestroySurface(dpy, surf);
+                    if (ctx != EGL_NO_CONTEXT) (void)DestroyContext(dpy, ctx);
+                }
+                // MakeCurrent sets this on every attempt; an unsuccessful auto attempt must not
+                // look like the app driving EGL itself.
+                g_appMadeContextCurrent.store(false, std::memory_order_release);
+            };
+
+            dpy = GetDisplay(EGL_DEFAULT_DISPLAY);
             EGLint major = 0, minor = 0;
-            if (dpy == EGL_NO_DISPLAY || !Initialize(dpy, &major, &minor)) {
-                MGLOG_E("AutoContext: eglGetDisplay/eglInitialize failed, egl error 0x%x", (unsigned)GetError());
-                return;
-            }
+            if (dpy == EGL_NO_DISPLAY || !Initialize(dpy, &major, &minor)) return fail("eglGetDisplay/eglInitialize");
             (void)BindAPI(EGL_OPENGL_API);
             const EGLint cfgAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
                                          EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
@@ -370,41 +390,28 @@ namespace MobileGL::MG_Impl::EGLImpl {
             EGLint numConfig = 0;
             if (!ChooseConfig(dpy, cfgAttribs, &config, 1, &numConfig) || numConfig < 1) {
                 const EGLint relaxed[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE};
-                if (!ChooseConfig(dpy, relaxed, &config, 1, &numConfig) || numConfig < 1) {
-                    MGLOG_E("AutoContext: eglChooseConfig failed, egl error 0x%x", (unsigned)GetError());
-                    return;
-                }
+                if (!ChooseConfig(dpy, relaxed, &config, 1, &numConfig) || numConfig < 1)
+                    return fail("eglChooseConfig");
             }
             const EGLint ctxAttribs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 6,
                                          EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
                                          EGL_NONE};
-            EGLContext ctx = CreateContext(dpy, config, EGL_NO_CONTEXT, ctxAttribs);
+            ctx = CreateContext(dpy, config, EGL_NO_CONTEXT, ctxAttribs);
             if (ctx == EGL_NO_CONTEXT) {
                 const EGLint plain[] = {EGL_NONE};
                 ctx = CreateContext(dpy, config, EGL_NO_CONTEXT, plain);
             }
-            if (ctx == EGL_NO_CONTEXT) {
-                MGLOG_E("AutoContext: eglCreateContext failed, egl error 0x%x", (unsigned)GetError());
-                return;
-            }
-            EGLSurface surf = CreateWindowSurface(dpy, config, reinterpret_cast<NativeWindowType>(layer), nullptr);
-            if (surf == EGL_NO_SURFACE) {
-                MGLOG_E("AutoContext: eglCreateWindowSurface failed, egl error 0x%x", (unsigned)GetError());
-                return;
-            }
+            if (ctx == EGL_NO_CONTEXT) return fail("eglCreateContext");
+            surf = CreateWindowSurface(dpy, config, reinterpret_cast<NativeWindowType>(layer), nullptr);
+            if (surf == EGL_NO_SURFACE) return fail("eglCreateWindowSurface");
             (void)GetError(); // clear stale errors so the check below is about MakeCurrent only
-            if (!MakeCurrent(dpy, surf, surf, ctx)) {
-                MGLOG_E("AutoContext: eglMakeCurrent failed, egl error 0x%x", (unsigned)GetError());
-                return;
-            }
-            // Post-check before the game goes on.
-            const EGLint err = GetError();
+            if (!MakeCurrent(dpy, surf, surf, ctx)) return fail("eglMakeCurrent");
+            if (GetError() != EGL_SUCCESS || state->GetCurrentContext() != ctx) return fail("eglMakeCurrent post-check");
+
+            // GetString only after a successful MakeCurrent.
             const GLubyte* renderer = MobileGL::MG_Impl::GLImpl::GetString(GL_RENDERER);
-            if (err != EGL_SUCCESS || !renderer || !renderer[0]) {
-                MGLOG_E("AutoContext: post-check failed (egl error 0x%x, GL_RENDERER=%s)", (unsigned)err,
-                        renderer ? reinterpret_cast<const char*>(renderer) : "(null)");
-                return;
-            }
+            if (!renderer || !renderer[0]) return fail("glGetString(GL_RENDERER)");
+            g_autoContextDone.store(true, std::memory_order_release);
             MGLOG_I("AutoContext: OK layer=%p ctx=%p surface=%p GL_RENDERER=%s", layer, ctx, surf,
                     reinterpret_cast<const char*>(renderer));
         }
