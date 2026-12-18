@@ -2399,7 +2399,7 @@ namespace MobileGL::MG_Backend::DirectGLES {
                     }
                     MGLOG_D("Texture state changed significantly or not initialized, regenerating texture buffer with "
                             "ID: %u, buffer ID: %u, buffer size: %zu, format: %s",
-                            m_backendTextureId, backendId, buffer ? buffer->GetSize() : rangeSize,
+                            m_backendTextureId, backendId, buffer ? buffer->GetSize() : static_cast<SizeT>(0),
                             MG_Util::ConvertGLEnumToString(glInternalFormat).c_str());
                     // A texture that names a window of the buffer needs the range form; the
                     // whole-buffer forms report offset 0 and the buffer's current size, which
