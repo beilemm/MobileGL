@@ -1,0 +1,78 @@
+name: Build MobileGL for iOS (arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      IOS_MIN: "14.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
+
+      - name: Install build tools
+        run: brew install cmake ninja || true
+
+      - name: Check out build submodules (no LFS, shallow)
+        run: |
+          export GIT_LFS_SKIP_SMUDGE=1
+          bash scripts/ci/checkout_submodules.sh library
+          (cd 3rdparty/glslang && python3 update_glslang_sources.py)
+
+      # MoltenVK is no longer built or linked here: the launcher ships its own
+      # libMoltenVK.dylib and MobileGL binds to it at runtime (dynamic_lookup),
+      # so the game does not end up with two copies. Vulkan headers come from
+      # 3rdparty/Vulkan-Headers.
+      - name: Configure MobileGL (iOS arm64)
+        run: |
+          cmake -S . -B build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMOBILEGL_IOS=ON \
+            -DMOBILEGL_LOG_ACTIVE_LEVEL=MOBILEGL_LOG_LEVEL_DEBUG \
+            -DMOBILEGL_BUILD_TEST=OFF \
+            -DMOBILEGL_BUILD_BENCHMARK=OFF \
+            -DMOBILEGL_BUILD_DISAGGREGATED=OFF \
+            -DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_SHARED_LINKER_FLAGS="-framework Metal -framework IOSurface -framework UIKit -framework CoreGraphics -framework QuartzCore -framework Foundation -lc++ -Wl,-undefined,dynamic_lookup"
+
+      - name: Build libMobileGL.dylib
+        run: cmake --build build-ios --target MobileGL -j "$(sysctl -n hw.ncpu)"
+
+      - name: Collect and ad-hoc sign
+        run: |
+          mkdir -p artifacts
+          DYLIB="$(find build-ios -name 'libMobileGL.dylib' | head -1)"
+          test -f "$DYLIB"
+          cp "$DYLIB" artifacts/libMobileGL.dylib
+          codesign -f -s - artifacts/libMobileGL.dylib
+          file artifacts/libMobileGL.dylib
+          otool -L artifacts/libMobileGL.dylib
+
+      - name: Build mobilegl-ios jar (Fabric preLaunch mod carrying the dylib)
+        run: |
+          cp mobilegl-ios-template.jar artifacts/mobilegl-ios-0.1.0.jar
+          mkdir -p jarstage/natives
+          cp artifacts/libMobileGL.dylib jarstage/natives/mobilegl.dylib
+          (cd jarstage && zip -r ../artifacts/mobilegl-ios-0.1.0.jar natives)
+          unzip -l artifacts/mobilegl-ios-0.1.0.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mobilegl-ios
+          path: |
+            artifacts/*.dylib
+            artifacts/*.jar
