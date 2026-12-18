@@ -1,0 +1,80 @@
+workflows:
+  mobilegl-ios-build:
+    name: Build MobileGL for iOS (arm64)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        MOLTENVK_TAG: v1.4.1   # MobileGL's Vulkan backend (Magma) runs on top of MoltenVK
+        IOS_MIN: "14.0"
+    scripts:
+      - name: Install build tools
+        script: |
+          brew install cmake ninja python3
+
+      - name: Check out build submodules (no LFS, shallow)
+        script: |
+          export GIT_LFS_SKIP_SMUDGE=1
+          bash scripts/ci/checkout_submodules.sh library
+          # glslang needs SPIRV-Tools / SPIRV-Headers fetched once
+          (cd 3rdparty/glslang && python3 update_glslang_sources.py)
+
+      - name: Build MoltenVK for iOS (static)
+        script: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$MOLTENVK_TAG" https://github.com/KhronosGroup/MoltenVK.git "$HOME/MoltenVK"
+          cd "$HOME/MoltenVK"
+          ./fetchDependencies --ios
+          make ios
+          MVK_LIB="$(find Package/Latest/MoltenVK/static/MoltenVK.xcframework -path '*ios-arm64/*' -name 'libMoltenVK.a' ! -path '*simulator*' | head -1)"
+          test -f "$MVK_LIB"
+          echo "MoltenVK static lib: $MVK_LIB"
+          echo "MVK_LIB=$(pwd)/$MVK_LIB" >> "$CM_ENV"
+
+      - name: Configure MobileGL (iOS arm64)
+        script: |
+          set -euo pipefail
+          cmake -S . -B build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMOBILEGL_IOS=ON \
+            -DMOBILEGL_VULKAN_LIBRARY="$MVK_LIB" \
+            -DMOBILEGL_BUILD_TEST=OFF \
+            -DMOBILEGL_BUILD_BENCHMARK=OFF \
+            -DMOBILEGL_BUILD_DISAGGREGATED=OFF \
+            -DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_SHARED_LINKER_FLAGS="-framework Metal -framework IOSurface -framework UIKit -framework CoreGraphics -framework QuartzCore -framework Foundation -lc++"
+
+      - name: Build libMobileGL.dylib
+        script: |
+          cmake --build build-ios --target MobileGL -j "$(sysctl -n hw.ncpu)"
+
+      - name: Collect and ad-hoc sign
+        script: |
+          set -euo pipefail
+          mkdir -p artifacts
+          DYLIB="$(find build-ios -name 'libMobileGL.dylib' | head -1)"
+          test -f "$DYLIB"
+          cp "$DYLIB" artifacts/libMobileGL.dylib
+          codesign -f -s - artifacts/libMobileGL.dylib
+          file artifacts/libMobileGL.dylib
+          otool -l artifacts/libMobileGL.dylib | grep -A4 LC_BUILD_VERSION || true
+          otool -L artifacts/libMobileGL.dylib
+
+      - name: Build mobilegl-ios jar (Fabric preLaunch mod carrying the dylib)
+        script: |
+          set -euo pipefail
+          # mobilegl-ios-template.jar must be committed at the repo root
+          cp mobilegl-ios-template.jar artifacts/mobilegl-ios-0.1.0.jar
+          mkdir -p jarstage/natives
+          cp artifacts/libMobileGL.dylib jarstage/natives/mobilegl.dylib
+          (cd jarstage && zip -r ../artifacts/mobilegl-ios-0.1.0.jar natives)
+          unzip -l artifacts/mobilegl-ios-0.1.0.jar
+    artifacts:
+      - artifacts/*.dylib
+      - artifacts/*.jar
