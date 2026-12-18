@@ -1008,6 +1008,9 @@ namespace MobileGL::MG_Impl::EGLImpl {
     // rectangles; a server-owned window hands them to the native present. Either way they are a
     // hint about what changed, never a limit on what is shown.
     EGLBoolean SwapBuffersWithDamage(EGLDisplay dpy, EGLSurface draw, const EGLint* rects, EGLint n_rects) {
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+        MGLOG_I("iOS present: eglSwapBuffers entry dpy=%p draw=%p rectCount=%d", dpy, draw, n_rects);
+#endif
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
 #if MOBILEGL_BUILD_DISAGGREGATED
         // The present is this thread's context's (GLStreamScope in EGLImpl.h).
@@ -1015,9 +1018,15 @@ namespace MobileGL::MG_Impl::EGLImpl {
 #endif
         auto* state = GetState();
         if (!state) {
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+            MGLOG_E("iOS present: no EGL state at eglSwapBuffers");
+#endif
             return EGL_FALSE;
         }
         if (!state->ValidateSurfaceOnDisplay(dpy, draw)) {
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+            MGLOG_E("iOS present: invalid EGL draw surface dpy=%p draw=%p", dpy, draw);
+#endif
             state->SetError(EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
@@ -1087,11 +1096,17 @@ namespace MobileGL::MG_Impl::EGLImpl {
         const Bool swapped = damage.IsFull() ? backendObject->SwapEGLBuffers(dpy, draw)
                                              : backendObject->SwapEGLBuffersWithDamage(dpy, draw, damage);
         if (!swapped) {
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+            MGLOG_E("iOS present: backend SwapEGLBuffers returned false dpy=%p draw=%p", dpy, draw);
+#endif
             MGLOG_E_ONCE("eglSwapBuffers failed on thread=%s dpy=%p draw=%p", CurrentThreadIdString().c_str(), dpy,
                          draw);
             state->SetError(EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+        MGLOG_I("iOS present: backend swap succeeded dpy=%p draw=%p", dpy, draw);
+#endif
 #if MOBILEGL_WAYLAND_WINDOWS
         // A resize made between frames takes effect for the next one.
         ApplyWaylandResize(state, dpy, draw);
