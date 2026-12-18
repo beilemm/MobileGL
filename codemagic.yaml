@@ -64,13 +64,12 @@ workflows:
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
             -DCMAKE_BUILD_TYPE=Release \
             -DMOBILEGL_IOS=ON \
-            -DMOBILEGL_VULKAN_LIBRARY="$MVK_LIB" \
             -DMOBILEGL_BUILD_TEST=OFF \
             -DMOBILEGL_BUILD_BENCHMARK=OFF \
             -DMOBILEGL_BUILD_DISAGGREGATED=OFF \
             -DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_SHARED_LINKER_FLAGS="-framework Metal -framework IOSurface -framework UIKit -framework CoreGraphics -framework QuartzCore -framework Foundation -lc++"
+            -DCMAKE_SHARED_LINKER_FLAGS="-framework Metal -framework IOSurface -framework UIKit -framework CoreGraphics -framework QuartzCore -framework Foundation -lc++ -Wl,-undefined,dynamic_lookup"
 
       - name: Build libMobileGL.dylib
         script: |
