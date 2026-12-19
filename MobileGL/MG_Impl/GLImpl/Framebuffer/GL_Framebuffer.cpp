@@ -25,6 +25,7 @@
 // framebuffer row, and MG_Impl/GLImpl and MG_Impl/Pipe are the same layer (this file already
 // includes MG_Impl/Pipe/PipeFill.h for MGP_FILL).
 #include <MG_Impl/Pipe/FramebufferEmit.h>
+#include <MG_Impl/EGLImpl/EGLImpl.h>
 #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
 #include <MG_Util/Converters/MGToMG/TextureEnumConverter.h>
@@ -3303,6 +3304,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateBlitMaskAndFilter(__func__, mask, filter)) return;
         BlitNamedFramebuffer_State(readFramebuffer, drawFramebuffer, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1,
                                    dstY1, mask, filter);
+        if (drawFramebuffer == 0) MobileGL::MG_Impl::EGLImpl::AutoPresentAfterWindowWrite();
     }
 
     void BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
@@ -3310,6 +3312,9 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateBlitMaskAndFilter(__func__, mask, filter)) return;
         if (!FramebufferImpl::ValidateBoundReadFramebufferIsSingleView(__func__)) return;
         BlitFramebuffer_Backend(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
+        GLint drawBinding = -1;
+        GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawBinding);
+        if (drawBinding == 0) MobileGL::MG_Impl::EGLImpl::AutoPresentAfterWindowWrite();
     }
 
     void BindRenderbuffer(GLenum target, GLuint renderbuffer) {
