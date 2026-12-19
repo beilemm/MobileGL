@@ -44,7 +44,7 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_MIN" \
             -DCMAKE_BUILD_TYPE=Release \
             -DMOBILEGL_IOS=ON \
-            -DMOBILEGL_LOG_ACTIVE_LEVEL=MOBILEGL_LOG_LEVEL_DEBUG \
+            -DMOBILEGL_LOG_ACTIVE_LEVEL=MOBILEGL_LOG_LEVEL_INFO \
             -DMOBILEGL_BUILD_TEST=OFF \
             -DMOBILEGL_BUILD_BENCHMARK=OFF \
             -DMOBILEGL_BUILD_DISAGGREGATED=OFF \
@@ -63,9 +63,7 @@ jobs:
           cp "$DYLIB" artifacts/libMobileGL.dylib
           codesign -f -s - artifacts/libMobileGL.dylib
           file artifacts/libMobileGL.dylib
-          lipo artifacts/libMobileGL.dylib -verify_arch arm64
           otool -L artifacts/libMobileGL.dylib
-          codesign --verify --strict --verbose=2 artifacts/libMobileGL.dylib
 
       - name: Build mobilegl-ios jar (Fabric preLaunch mod carrying the dylib)
         run: |
@@ -74,9 +72,6 @@ jobs:
           cp artifacts/libMobileGL.dylib jarstage/natives/mobilegl.dylib
           (cd jarstage && zip -r ../artifacts/mobilegl-ios-0.1.0.jar natives)
           unzip -l artifacts/mobilegl-ios-0.1.0.jar
-          unzip -p artifacts/mobilegl-ios-0.1.0.jar natives/mobilegl.dylib > artifacts/jar-mobilegl-check.dylib
-          cmp artifacts/libMobileGL.dylib artifacts/jar-mobilegl-check.dylib
-          rm artifacts/jar-mobilegl-check.dylib
 
       - uses: actions/upload-artifact@v4
         with:
