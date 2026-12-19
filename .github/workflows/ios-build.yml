@@ -14,6 +14,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Apply black-screen patch (skipped if already applied)
+        run: |
+          if git apply --check ios-black-screen-fix.patch 2>/dev/null; then
+            git apply ios-black-screen-fix.patch
+            echo "patch applied"
+          elif git apply --check -R ios-black-screen-fix.patch 2>/dev/null; then
+            echo "patch already applied in the source, skipping"
+          else
+            echo "ios-black-screen-fix.patch does not apply to this source"
+            exit 1
+          fi
+
       - name: Select Xcode (16.4 if present, else newest 16.x)
         run: |
           ls /Applications | grep -i '^Xcode' || true
