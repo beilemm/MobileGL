@@ -1,0 +1,96 @@
+--- a/MobileGL/MG_Impl/EGLImpl/EGLImpl.cpp
++++ b/MobileGL/MG_Impl/EGLImpl/EGLImpl.cpp
+@@ -249,6 +249,10 @@
+     namespace {
+         std::atomic<bool> g_appMadeContextCurrent{false};
+         std::atomic<bool> g_autoContextDone{false};
++        // The display and window surface the auto-context built, kept so a frame can be presented
++        // without any EGL call from the launcher (see AutoPresentAfterWindowWrite below).
++        std::atomic<EGLDisplay> g_autoDisplay{EGL_NO_DISPLAY};
++        std::atomic<EGLSurface> g_autoSurface{EGL_NO_SURFACE};
+ 
+         template <typename Fn>
+         Fn ObjcFn() {
+@@ -411,6 +415,11 @@
+             // GetString only after a successful MakeCurrent.
+             const GLubyte* renderer = MobileGL::MG_Impl::GLImpl::GetString(GL_RENDERER);
+             if (!renderer || !renderer[0]) return fail("glGetString(GL_RENDERER)");
++            // MakeCurrent flags every call as the app driving EGL; this one was ours, so the
++            // auto-present below stays armed until the app makes a context current itself.
++            g_appMadeContextCurrent.store(false, std::memory_order_release);
++            g_autoDisplay.store(dpy, std::memory_order_release);
++            g_autoSurface.store(surf, std::memory_order_release);
+             g_autoContextDone.store(true, std::memory_order_release);
+             MGLOG_I("AutoContext: OK layer=%p ctx=%p surface=%p GL_RENDERER=%s", layer, ctx, surf,
+                     reinterpret_cast<const char*>(renderer));
+@@ -418,6 +427,29 @@
+     } // namespace
+ #else
+     namespace { inline void AutoCreateContextIfNeeded() {} }
++#endif
++
++#if defined(__APPLE__) && defined(MOBILEGL_IOS)
++    // iOS: the launcher never calls eglSwapBuffers on this library, so a frame that was drawn would
++    // never reach the CAMetalLayer and the screen stays black. The frame's last step is the blit
++    // of the main target into the window framebuffer; presenting right after it shows the frame.
++    // Only runs for the auto-created context (an app that drives EGL presents on its own), and
++    // can be turned off with MOBILEGL_AUTO_PRESENT=0.
++    void AutoPresentAfterWindowWrite() {
++        if (!g_autoContextDone.load(std::memory_order_acquire)) return;
++        if (g_appMadeContextCurrent.load(std::memory_order_acquire)) return;
++        static const bool disabled = [] {
++            const char* off = std::getenv("MOBILEGL_AUTO_PRESENT");
++            return off != nullptr && off[0] == '0';
++        }();
++        if (disabled) return;
++        const EGLDisplay dpy = g_autoDisplay.load(std::memory_order_acquire);
++        const EGLSurface surf = g_autoSurface.load(std::memory_order_acquire);
++        if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return;
++        (void)SwapBuffers(dpy, surf);
++    }
++#else
++    void AutoPresentAfterWindowWrite() {}
+ #endif
+ 
+     std::recursive_mutex* LockGLCommands(Bool bindStream) {
+--- a/MobileGL/MG_Impl/EGLImpl/EGLImpl.h
++++ b/MobileGL/MG_Impl/EGLImpl/EGLImpl.h
+@@ -121,6 +121,10 @@
+     // Serialize commands that use the same backend binding shadows.
+     std::recursive_mutex* LockGLCommands(Bool bindStream = true);
+ 
++    // iOS only (no-op elsewhere): presents the frame after a write into the window framebuffer
++    // when the launcher never calls eglSwapBuffers itself.
++    void AutoPresentAfterWindowWrite();
++
+     class GLStreamScope {
+     public:
+         GLStreamScope() : m_mutex(LockGLCommands()) {}
+--- a/MobileGL/MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.cpp
++++ b/MobileGL/MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.cpp
+@@ -25,6 +25,7 @@
+ // framebuffer row, and MG_Impl/GLImpl and MG_Impl/Pipe are the same layer (this file already
+ // includes MG_Impl/Pipe/PipeFill.h for MGP_FILL).
+ #include <MG_Impl/Pipe/FramebufferEmit.h>
++#include <MG_Impl/EGLImpl/EGLImpl.h>
+ #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
+ #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
+ #include <MG_Util/Converters/MGToMG/TextureEnumConverter.h>
+@@ -3303,6 +3304,7 @@
+         if (!ValidateBlitMaskAndFilter(__func__, mask, filter)) return;
+         BlitNamedFramebuffer_State(readFramebuffer, drawFramebuffer, srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1,
+                                    dstY1, mask, filter);
++        if (drawFramebuffer == 0) MobileGL::MG_Impl::EGLImpl::AutoPresentAfterWindowWrite();
+     }
+ 
+     void BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
+@@ -3310,6 +3312,9 @@
+         if (!ValidateBlitMaskAndFilter(__func__, mask, filter)) return;
+         if (!FramebufferImpl::ValidateBoundReadFramebufferIsSingleView(__func__)) return;
+         BlitFramebuffer_Backend(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
++        GLint drawBinding = -1;
++        GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawBinding);
++        if (drawBinding == 0) MobileGL::MG_Impl::EGLImpl::AutoPresentAfterWindowWrite();
+     }
+ 
+     void BindRenderbuffer(GLenum target, GLuint renderbuffer) {
