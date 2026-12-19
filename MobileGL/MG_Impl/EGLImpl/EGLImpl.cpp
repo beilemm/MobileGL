@@ -249,6 +249,10 @@ namespace MobileGL::MG_Impl::EGLImpl {
     namespace {
         std::atomic<bool> g_appMadeContextCurrent{false};
         std::atomic<bool> g_autoContextDone{false};
+        // The display and window surface the auto-context built, kept so a frame can be presented
+        // without any EGL call from the launcher (see AutoPresentAfterWindowWrite below).
+        std::atomic<EGLDisplay> g_autoDisplay{EGL_NO_DISPLAY};
+        std::atomic<EGLSurface> g_autoSurface{EGL_NO_SURFACE};
 
         template <typename Fn>
         Fn ObjcFn() {
@@ -411,6 +415,11 @@ namespace MobileGL::MG_Impl::EGLImpl {
             // GetString only after a successful MakeCurrent.
             const GLubyte* renderer = MobileGL::MG_Impl::GLImpl::GetString(GL_RENDERER);
             if (!renderer || !renderer[0]) return fail("glGetString(GL_RENDERER)");
+            // MakeCurrent flags every call as the app driving EGL; this one was ours, so the
+            // auto-present below stays armed until the app makes a context current itself.
+            g_appMadeContextCurrent.store(false, std::memory_order_release);
+            g_autoDisplay.store(dpy, std::memory_order_release);
+            g_autoSurface.store(surf, std::memory_order_release);
             g_autoContextDone.store(true, std::memory_order_release);
             MGLOG_I("AutoContext: OK layer=%p ctx=%p surface=%p GL_RENDERER=%s", layer, ctx, surf,
                     reinterpret_cast<const char*>(renderer));
@@ -418,6 +427,29 @@ namespace MobileGL::MG_Impl::EGLImpl {
     } // namespace
 #else
     namespace { inline void AutoCreateContextIfNeeded() {} }
+#endif
+
+#if defined(__APPLE__) && defined(MOBILEGL_IOS)
+    // iOS: the launcher never calls eglSwapBuffers on this library, so a frame that was drawn would
+    // never reach the CAMetalLayer and the screen stays black. The frame's last step is the blit
+    // of the main target into the window framebuffer; presenting right after it shows the frame.
+    // Only runs for the auto-created context (an app that drives EGL presents on its own), and
+    // can be turned off with MOBILEGL_AUTO_PRESENT=0.
+    void AutoPresentAfterWindowWrite() {
+        if (!g_autoContextDone.load(std::memory_order_acquire)) return;
+        if (g_appMadeContextCurrent.load(std::memory_order_acquire)) return;
+        static const bool disabled = [] {
+            const char* off = std::getenv("MOBILEGL_AUTO_PRESENT");
+            return off != nullptr && off[0] == '0';
+        }();
+        if (disabled) return;
+        const EGLDisplay dpy = g_autoDisplay.load(std::memory_order_acquire);
+        const EGLSurface surf = g_autoSurface.load(std::memory_order_acquire);
+        if (dpy == EGL_NO_DISPLAY || surf == EGL_NO_SURFACE) return;
+        (void)SwapBuffers(dpy, surf);
+    }
+#else
+    void AutoPresentAfterWindowWrite() {}
 #endif
 
     std::recursive_mutex* LockGLCommands(Bool bindStream) {
@@ -1008,9 +1040,6 @@ namespace MobileGL::MG_Impl::EGLImpl {
     // rectangles; a server-owned window hands them to the native present. Either way they are a
     // hint about what changed, never a limit on what is shown.
     EGLBoolean SwapBuffersWithDamage(EGLDisplay dpy, EGLSurface draw, const EGLint* rects, EGLint n_rects) {
-#if defined(__APPLE__) && defined(MOBILEGL_IOS)
-        MGLOG_I("iOS present: eglSwapBuffers entry dpy=%p draw=%p rectCount=%d", dpy, draw, n_rects);
-#endif
         const std::lock_guard<std::recursive_mutex> operationLock(EGLOperationMutex());
 #if MOBILEGL_BUILD_DISAGGREGATED
         // The present is this thread's context's (GLStreamScope in EGLImpl.h).
@@ -1018,15 +1047,9 @@ namespace MobileGL::MG_Impl::EGLImpl {
 #endif
         auto* state = GetState();
         if (!state) {
-#if defined(__APPLE__) && defined(MOBILEGL_IOS)
-            MGLOG_E("iOS present: no EGL state at eglSwapBuffers");
-#endif
             return EGL_FALSE;
         }
         if (!state->ValidateSurfaceOnDisplay(dpy, draw)) {
-#if defined(__APPLE__) && defined(MOBILEGL_IOS)
-            MGLOG_E("iOS present: invalid EGL draw surface dpy=%p draw=%p", dpy, draw);
-#endif
             state->SetError(EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
@@ -1096,17 +1119,11 @@ namespace MobileGL::MG_Impl::EGLImpl {
         const Bool swapped = damage.IsFull() ? backendObject->SwapEGLBuffers(dpy, draw)
                                              : backendObject->SwapEGLBuffersWithDamage(dpy, draw, damage);
         if (!swapped) {
-#if defined(__APPLE__) && defined(MOBILEGL_IOS)
-            MGLOG_E("iOS present: backend SwapEGLBuffers returned false dpy=%p draw=%p", dpy, draw);
-#endif
             MGLOG_E_ONCE("eglSwapBuffers failed on thread=%s dpy=%p draw=%p", CurrentThreadIdString().c_str(), dpy,
                          draw);
             state->SetError(EGL_BAD_SURFACE);
             return EGL_FALSE;
         }
-#if defined(__APPLE__) && defined(MOBILEGL_IOS)
-        MGLOG_I("iOS present: backend swap succeeded dpy=%p draw=%p", dpy, draw);
-#endif
 #if MOBILEGL_WAYLAND_WINDOWS
         // A resize made between frames takes effect for the next one.
         ApplyWaylandResize(state, dpy, draw);

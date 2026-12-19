@@ -121,6 +121,10 @@ namespace MobileGL::MG_Impl::EGLImpl {
     // Serialize commands that use the same backend binding shadows.
     std::recursive_mutex* LockGLCommands(Bool bindStream = true);
 
+    // iOS only (no-op elsewhere): presents the frame after a write into the window framebuffer
+    // when the launcher never calls eglSwapBuffers itself.
+    void AutoPresentAfterWindowWrite();
+
     class GLStreamScope {
     public:
         GLStreamScope() : m_mutex(LockGLCommands()) {}
